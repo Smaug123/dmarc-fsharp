@@ -5,7 +5,6 @@ open System.IO
 open System.IO.Compression
 open System.Security.Cryptography
 open System.Text
-open System.Threading
 open System.Xml
 open Dmarc
 open MimeKit
@@ -163,59 +162,33 @@ module Program =
         if errors.Count <> 0 then
             failwith $"Got errors! %+A{errors}"
 
-        let failures = ref 0
-        let total = ref 0
-        let tempErrors = ref 0
-
         for report in success do
             if not report.ReportMetadata.Error.IsEmpty then
-                eprintfn $"Got an error report: %+A{report}"
+                eprintfn "Reporter flagged a policy error"
 
-            if report.PolicyPublished.Domain <> domain then
-                eprintfn $"Got a report which was not for my domain: %+A{report}"
+        let relevant =
+            success
+            |> List.filter (fun report ->
+                String.Equals (report.PolicyPublished.Domain, domain, StringComparison.OrdinalIgnoreCase)
+            )
 
-            for record in report.Records do
-                let mutable isOk = true
+        if relevant.Length <> success.Length then
+            eprintfn "Ignored reports for another domain"
 
-                match record.Row.Policy.Disposition with
-                | Disposition.Quarantine ->
-                    isOk <- false
-                    eprintfn $"Quarantine"
-                | Disposition.Reject ->
-                    isOk <- false
-                    eprintfn $"Rejected"
-                | Disposition.None -> ()
+        let records = relevant |> List.collect (fun report -> report.Records)
+        let counts = Summary.ofRecords records
+        printfn "Reports: %i, rows: %i, messages: %i" relevant.Length records.Length counts.Messages
 
-                match record.Row.Policy.Dkim with
-                | DmarcResult.Fail ->
-                    if
-                        record.AuthResults.Dkim
-                        |> List.forall (fun r -> r.Result = DkimResult.TempError)
-                    then
-                        eprintfn $"Temporary failure killed DKIM; not counting."
-                        Interlocked.Increment tempErrors |> ignore<int>
-                    else
-                        isOk <- false
-                        eprintfn $"Failed DKIM."
-                | DmarcResult.Pass -> ()
+        if records.IsEmpty then
+            printfn "No observations. Mail health unknown."
+        else
+            printfn "DMARC pass: %i, fail: %i" counts.Passed counts.DmarcFailures
+            printfn "Alignment failures: DKIM %i, SPF %i" counts.DkimFailures counts.SpfFailures
 
-                match record.Row.Policy.Spf with
-                | DmarcResult.Fail ->
-                    isOk <- false
-                    eprintfn $"Failed SPF"
-                | DmarcResult.Pass -> ()
+            printfn
+                "Disposition: no action %i, quarantine %i, reject %i"
+                counts.NoAction
+                counts.Quarantined
+                counts.Rejected
 
-                match record.AuthResults.SpfHead.Result with
-                | SpfResult.Pass -> ()
-                | _ ->
-                    isOk <- false
-                    eprintfn $"SPF auth result was not Pass"
-
-                if not isOk then
-                    Interlocked.Increment failures |> ignore<int>
-                    eprintfn $"%O{record}"
-
-                Interlocked.Increment total |> ignore<int>
-
-        printfn "Failed: %i/%i" failures.Value total.Value
         0

@@ -110,11 +110,14 @@ module TestMailbox =
     [<Test>]
     let ``Reads gzip only for the selected address`` () =
         let attachments = [ "application/gzip", gzip report ]
-        let other = message "other@example.com" "reporter@example.net" attachments
+
+        let other =
+            message "other@example.com" "reporter@example.net" [ "application/gzip", gzip "invalid" ]
+
         let result = run [] [ mail attachments ; other ]
         result.Errors |> shouldEqual ""
         result.ExitCode |> shouldEqual 0
-        result.Output |> shouldEqual "Failed: 0/1"
+        Assert.That (result.Output, Does.Contain "Reports: 1, rows: 1, messages: 1")
 
     [<TestCase("application/zip")>]
     [<TestCase("application/gzip")>]
@@ -123,4 +126,4 @@ module TestMailbox =
         let result = run [] [ msg ]
         result.Errors |> shouldEqual ""
         result.ExitCode |> shouldEqual 0
-        result.Output |> shouldEqual "Failed: 0/1"
+        Assert.That (result.Output, Does.Contain "Reports: 1, rows: 1, messages: 1")
