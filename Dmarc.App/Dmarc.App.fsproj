@@ -9,8 +9,11 @@
         <Compile Include="Input.fs"/>
         <Compile Include="Summary.fs"/>
         <Compile Include="Replay.fs"/>
+        <Compile Include="ConfigJson.fs"/>
         <Compile Include="Routes.fs"/>
         <Compile Include="Assessment.fs"/>
+        <Compile Include="Manifest.fs"/>
+        <Compile Include="Coverage.fs"/>
         <Compile Include="Program.fs"/>
     </ItemGroup>
 

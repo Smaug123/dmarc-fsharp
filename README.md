@@ -3,7 +3,8 @@
 Replay a local archive of DMARC aggregate reports. The scanner shows who
 reported seeing mail from a domain, which sources they saw, and how many
 messages passed each check. It reads files locally and makes no changes to
-the mailbox. Reporter identities are **unverified**.
+the mailbox. Offline replay treats reporter identities as **unverified**.
+An unattended scan can use delivery evidence supplied by your mail system.
 
 ## Run
 
@@ -111,6 +112,79 @@ other values are `none` and `quarantine`. Without this field, the scanner
 shows disagreements between observed `p` values. The policy review also
 includes reporter errors. It does not query or change DNS.
 
+## Scan with trusted delivery evidence
+
+Use this mode only with a collector you trust. The collector must obtain the
+**outer** message's aligned DMARC result and authenticated From domain from
+the receiving mail system. Keep its manifest in a protected location outside
+the mailbox, checkout and Nix store. Anyone who can write the manifest can
+attest to a message. The digest binds an attestation to the exact bytes read
+by the scanner. It cannot authenticate the collector.
+
+```sh
+nix run . -- ./reports example.com dmarc@example.com \
+  --config "$HOME/.config/dmarc/routes.json" \
+  --unattended "$HOME/.local/state/dmarc/deliveries.json"
+```
+
+The collector supplies a complete UTF-8 JSON file like this one. The example
+digest is a placeholder.
+
+```json
+{
+  "lastAttempt": "success",
+  "lastSuccess": "2024-05-27T01:00:00Z",
+  "deliveries": [
+    {
+      "file": "0.eml",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "received": "2024-05-27T00:02:00Z",
+      "recipient": "dmarc@example.com",
+      "dmarcPassFrom": "reports.example.net"
+    }
+  ]
+}
+```
+
+* Record a successful collection even when the folder is empty. On failure
+  set `lastAttempt` to `failed` and retain the previous `lastSuccess`, or use
+  `null` if no collection has succeeded. Publish the manifest atomically
+  after writing complete messages. Use a regular file, with one entry per
+  filename and a hex SHA-256 of each original file.
+* Supply the actual envelope recipient and UTC receipt time. Set
+  `dmarcPassFrom` to `null` unless the receiver attested to an aligned pass.
+  The scanner ignores `From`, `To`, `X-Original-To` and `Authentication-Results`
+  headers for trust. It requires an exact recipient match, a configured
+  reporter From domain and the requested XML policy domain **before**
+  grouping copies by configured reporter, policy domain and report ID.
+* The default window is seven days ending now. Use `--days N` to change its
+  length. For a reproducible replay, pass `--as-of YYYY-MM-DDTHH:MM:SSZ`
+  and a manifest with collection status as of that time. A later collection
+  success is invalid. Later deliveries are excluded. Periods ending after
+  receipt are rejected. Both `--received-from-mtime` and `--findings` are
+  offline options.
+
+The unattended summary shows three independent clocks.
+
+| Clock | Timestamp | Stale after |
+| --- | --- | --- |
+| Collection | Last successful scan or sync by the collector | 36 hours |
+| Analysis | Last completed analysis, including a partial scan | 36 hours |
+| Reporter | Latest accepted period end across the archive, even outside the window | 72 hours for regular reporters only |
+
+A missing timestamp is shown as `never`. Occasional reporters have no
+deadline. A late delivery of an old report leaves coverage old. A completed
+scan prints its own completion time (`--as-of` for a replay). If the next job
+fails or never runs, age the last completion time independently. The scanner
+does not persist state. Empty windows mean mail health is unknown.
+
+Unattended scans show current findings for named routes and counts for
+unresolved sources, unknown routes and policy reviews. Gaps such as missing
+files, failed attestations, digest mismatches and malformed attachments are
+counted by reason on stderr. Input warnings cover the retained archive so
+that a newly arrived conflict stays visible even for an old period. Use
+offline replay privately for details.
+
 ## Interpret the result
 
 The summary weights rows by message count. Either aligned DKIM or aligned SPF
@@ -118,7 +192,7 @@ suffices for a DMARC pass. A direct sender that loses DKIM can still pass via
 SPF. Receiver actions are counted separately. Each sender's breakdown shows
 the alignment checks, action, overrides and underlying authentication results.
 
-The scanner groups copies by reporting organisation (falling back to the
+Offline replay groups copies by reporting organisation (falling back to the
 contact address), policy domain and report ID. Equal parsed reports count once.
 Conflicting versions are excluded together. Overlapping periods with different
 IDs are flagged and counted in full, so totals can include repeated observations.
@@ -126,10 +200,11 @@ IDs are flagged and counted in full, so totals can include repeated observations
 | Exit | Meaning |
 | --- | --- |
 | 0 | Scan completed without input warnings. Zero observations means mail health is unknown. |
-| 1 | Invalid arguments, unreadable mailbox, or unreadable or invalid configuration. |
-| 2 | Review stderr for rejected inputs, conflicts, overlaps or reporter warnings. Stdout contains the usable observations. |
+| 1 | Fatal failure such as invalid arguments, unreadable mailbox, or invalid or unreadable configuration or manifest. |
+| 2 | The scan completed with input warnings or the collector reported a failed attempt. Stdout includes usable observations and stderr counts or explains input warnings. |
 
-Authentication failures are observations. They do not change the exit status.
+Authentication failures in the reported traffic and clock ages do not
+change the exit status.
 
 ## Parser and tests
 

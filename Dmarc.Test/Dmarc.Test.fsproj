@@ -17,6 +17,7 @@
         <Compile Include="TestReplay.fs" />
         <Compile Include="TestRoutes.fs" />
         <Compile Include="TestAssessment.fs" />
+        <Compile Include="TestCoverage.fs" />
         <EmbeddedResource Include="routes.example.json" />
         <EmbeddedResource Include="current.xml" />
         <EmbeddedResource Include="example.xml" />
