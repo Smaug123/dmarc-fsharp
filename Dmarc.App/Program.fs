@@ -20,19 +20,22 @@ module Program =
         | false, _ -> None
 
     let private options args =
-        let rec loop cutoff days fromMtime config remaining =
+        let rec loop cutoff days fromMtime config findings remaining =
             match remaining with
             | "--config" :: path :: rest when Option.isNone config && not (String.IsNullOrWhiteSpace path) ->
-                loop cutoff days fromMtime (Some path) rest
+                loop cutoff days fromMtime (Some path) findings rest
+            | "--findings" :: rest when not findings -> loop cutoff days fromMtime config true rest
             | "--as-of" :: timestamp :: rest when Option.isNone cutoff ->
                 parseCutoff timestamp
-                |> Option.bind (fun t -> loop (Some t) days fromMtime config rest)
+                |> Option.bind (fun t -> loop (Some t) days fromMtime config findings rest)
             | "--days" :: value :: rest when Option.isNone days ->
                 match Int32.TryParse (value, NumberStyles.None, CultureInfo.InvariantCulture) with
-                | true, n when n > 0 -> loop cutoff (Some n) fromMtime config rest
+                | true, n when n > 0 -> loop cutoff (Some n) fromMtime config findings rest
                 | _ -> None
-            | "--received-from-mtime" :: rest when not fromMtime -> loop cutoff days true config rest
-            | [] ->
+            | "--received-from-mtime" :: rest when not fromMtime -> loop cutoff days true config findings rest
+            | [] when not findings || Option.isSome config ->
+                let config = config |> Option.map (fun path -> path, findings)
+
                 match cutoff, days, fromMtime with
                 | None, None, false -> Some (config, Window.All, None)
                 | Some t, _, _ ->
@@ -46,16 +49,16 @@ module Program =
                 | _ -> None
             | _ -> None
 
-        loop None None false None args
+        loop None None false None false args
 
     let private readConfig domain path =
         match path with
         | None -> Ok None
-        | Some file ->
+        | Some (file, findings) ->
             try
                 File.ReadAllText (file, Text.UTF8Encoding (false, true))
                 |> Routes.parse domain
-                |> Result.map Some
+                |> Result.map (fun settings -> Some (settings, findings))
                 |> Result.mapError (fun reason -> $"Invalid configuration. %s{reason}")
             with
             | :? Text.DecoderFallbackException -> Error "Invalid configuration. Expected UTF-8 text."
@@ -184,6 +187,100 @@ module Program =
             for description, group in records |> List.groupBy evidence |> List.sortBy fst do
                 printfn "    %i  %s" (Summary.ofRecords group).Messages description
 
+    let private explain =
+        function
+        | Assessment.LostAlignment Routes.Dkim -> "DKIM alignment", "Check the signing key, selector and DNS."
+        | Assessment.LostAlignment Routes.Spf ->
+            "SPF alignment", "Check the envelope sender, outbound IPs and SPF record."
+        | Assessment.Quarantined -> "quarantined", "Check receiver policy, overrides and authentication."
+        | Assessment.Rejected -> "rejected", "Check receiver policy, overrides and authentication."
+        | Assessment.UnexplainedPass ->
+            "unexplained aligned pass", "Check for forwarding, a new service or overlapping routes."
+        | Assessment.UnconfirmedSigner ->
+            "expected signer unconfirmed", "Compare passing signatures with the configured domains and rotating keys."
+
+    let private groupSummary (group : Assessment.Group) =
+        let subject =
+            match group.Subject with
+            | Assessment.Named name -> $"route=%s{quote name}"
+            | Assessment.Unresolved (domain, ip) -> $"unresolved From=%s{quote domain} source=%s{ip}"
+
+        let reporters =
+            group.Evidence |> List.distinctBy (fun item -> item.Key.Reporter) |> List.length
+
+        let fault, _ = explain group.Fault
+        $"%s{subject} fault=%s{fault} messages=%i{group.Messages} DMARC passed=%i{group.Passed} reporters=%i{reporters}"
+
+    let private reference key (period : DateRange) (source : Source) =
+        $"%s{describe key} %s{timestamp period.Begin} to %s{timestamp period.End} (%O{source})"
+
+    let private showFindings (result : Assessment.Result) =
+        printfn "Current findings (dry run, unverified reports)"
+
+        if result.Current.IsEmpty then
+            printfn "  No current route findings in the selected reports."
+
+        for group in result.Current do
+            let _, suggestion = explain group.Fault
+            printfn "  %s %s" (group.Level.ToString().ToUpperInvariant ()) (groupSummary group)
+            printfn "    %s" suggestion
+
+        for route in result.UnknownRoutes do
+            printfn "  UNKNOWN route=%s (no observations in this window)" (quote route)
+
+        if not result.History.IsEmpty then
+            printfn "Finding history (including current)"
+
+            let active =
+                [
+                    for group in result.Current do
+                        for item in group.Evidence do
+                            yield group.Subject, group.Fault, item.Key
+                ]
+                |> Set.ofList
+
+            for group in result.History do
+                printfn "  %s" (groupSummary group)
+
+                for item in group.Evidence do
+                    let state =
+                        if active.Contains (group.Subject, group.Fault, item.Key) then
+                            "current"
+                        else
+                            "earlier"
+
+                    let reason =
+                        if item.Recurring then
+                            "recurring failure, temporary errors now"
+                        elif item.Level = Assessment.Warning then
+                            "temporary errors"
+                        else
+                            item.Level.ToString ()
+
+                    printfn
+                        "    %s %s messages=%i DMARC passed=%i (%s)"
+                        state
+                        (reference item.Key item.Period item.Source)
+                        item.Counts.Messages
+                        item.Counts.Passed
+                        reason
+
+        if not result.PolicyReviews.IsEmpty then
+            printfn "Policy review (selected periods)"
+
+            for report, issues in result.PolicyReviews do
+                let policy = report.Report.PolicyPublished.Policy.ToString().ToLowerInvariant ()
+                printfn "  %s p=%s" (reference report.Key report.Period report.Source) policy
+
+                for issue in issues do
+                    match issue with
+                    | Assessment.Expected expected ->
+                        printfn "    expected p=%s" (expected.ToString().ToLowerInvariant ())
+                    | Assessment.DifferentPolicies -> printfn "    Different policies observed in this window."
+                    | Assessment.ReportedError message -> printfn "    Reporter error %s" (quote message)
+
+            printfn "  Check published DNS and allow for propagation before investigating persistent differences."
+
     let private scan directory domain email config window receivedBy =
         let review = Input.read email receivedBy directory |> Replay.analyse domain window
 
@@ -207,13 +304,17 @@ module Program =
                 counts.Quarantined
                 counts.Rejected
 
-        inventory config review.Reports
+        inventory (Option.map fst config) review.Reports
+
+        match config with
+        | Some (settings, true) -> Assessment.analyse settings review |> showFindings
+        | _ -> ()
 
         if review.Findings.IsEmpty then 0 else 2
 
     let private usage () =
         eprintfn
-            "Usage: dmarc MAILBOX DOMAIN REPORT-ADDRESS [--config FILE] [--as-of YYYY-MM-DDTHH:MM:SSZ [--days N] [--received-from-mtime]]"
+            "Usage: dmarc MAILBOX DOMAIN REPORT-ADDRESS [--config FILE [--findings]] [--as-of YYYY-MM-DDTHH:MM:SSZ [--days N] [--received-from-mtime]]"
 
         1
 

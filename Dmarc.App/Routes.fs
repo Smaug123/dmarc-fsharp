@@ -4,6 +4,7 @@ open System
 open System.Net
 open System.Net.Sockets
 open System.Text.Json
+open Dmarc
 
 [<RequireQualifiedAccess>]
 module Routes =
@@ -44,6 +45,7 @@ module Routes =
             {
                 Routes : Route list
                 Reporters : Reporter list
+                ExpectedPolicy : DomainPolicy option
             }
 
     type Evidence =
@@ -58,6 +60,11 @@ module Routes =
         | Ambiguous of Evidence list
 
     let reporters config = config.Reporters
+
+    let routeNames config =
+        config.Routes |> List.map (fun r -> r.Name)
+
+    let expectedPolicy config = config.ExpectedPolicy
 
     // A missing signature or failed check must never change a sender's identity.
     let identify config headerFrom (source : IPAddress) =
@@ -235,7 +242,11 @@ module Routes =
                 JsonDocument.Parse (json, JsonDocumentOptions (AllowDuplicateProperties = false))
 
             let obj =
-                fields "configuration" [ "policyDomain" ; "routes" ; "reporters" ] [] document.RootElement
+                fields
+                    "configuration"
+                    [ "policyDomain" ; "routes" ; "reporters" ]
+                    [ "expectedPolicy" ]
+                    document.RootElement
 
             let policy = domain "policyDomain" obj.["policyDomain"]
 
@@ -244,6 +255,15 @@ module Routes =
 
             Ok
                 {
+                    ExpectedPolicy =
+                        Map.tryFind "expectedPolicy" obj
+                        |> Option.map (fun item ->
+                            match text "expectedPolicy" item with
+                            | "none" -> DomainPolicy.None
+                            | "quarantine" -> DomainPolicy.Quarantine
+                            | "reject" -> DomainPolicy.Reject
+                            | _ -> invalid "expectedPolicy" "expected none, quarantine or reject"
+                        )
                     Routes =
                         items "routes" route obj.["routes"]
                         |> uniqueBy "routes" (fun r -> r.Name.ToLowerInvariant ())

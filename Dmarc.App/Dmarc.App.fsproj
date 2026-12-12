@@ -10,6 +10,7 @@
         <Compile Include="Summary.fs"/>
         <Compile Include="Replay.fs"/>
         <Compile Include="Routes.fs"/>
+        <Compile Include="Assessment.fs"/>
         <Compile Include="Program.fs"/>
     </ItemGroup>
 
