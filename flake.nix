@@ -58,6 +58,17 @@
           testProjectFile = "./Dmarc.Test/Dmarc.Test.fsproj";
           nugetDeps = ./nix/deps.json; # `nix build .#default.fetch-deps && ./result` and put the result here
           doCheck = true;
+          # Avoid the .App suffix. On macOS it caused both the launcher and its wrapper to exit with SIGKILL.
+          meta.mainProgram = "dmarc";
+          postInstall = ''
+            mv "$out/lib/${pname}/Dmarc.App" "$out/lib/${pname}/dmarc"
+          '';
+          doInstallCheck = true;
+          installCheckPhase = ''
+            mkdir empty-mailbox
+            "$out/bin/dmarc" empty-mailbox example.org reports@example.org > scan.txt
+            grep -F 'No observations' scan.txt
+          '';
         };
       };
       devShell = pkgs.mkShell {
