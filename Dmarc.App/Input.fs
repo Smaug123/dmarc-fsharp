@@ -30,7 +30,7 @@ type Source =
         let file = System.Text.Json.JsonSerializer.Serialize this.File
 
         match this.Part with
-        | Some n -> $"{file} attachment {n}"
+        | Some n -> $"%s{file} attachment %i{n}"
         | None -> file
 
 [<RequireQualifiedAccess>]

@@ -66,19 +66,19 @@ module Program =
     let private quote (s : string) = JsonSerializer.Serialize s
 
     let private describe (key : ReportKey) =
-        $"reporter={quote key.Reporter} id={quote key.Id}"
+        $"reporter=%s{quote key.Reporter} id=%s{quote key.Id}"
 
     let private diagnostic =
         function
-        | RejectedInput (source, reason) -> $"{source}: {reason}"
-        | OtherDomain (source, domain) -> $"{source}: excluded policy domain {quote domain}"
-        | InvalidPeriod source -> $"{source}: Invalid period"
+        | RejectedInput (source, reason) -> $"%O{source}: %O{reason}"
+        | OtherDomain (source, domain) -> $"%O{source}: excluded policy domain %s{quote domain}"
+        | InvalidPeriod source -> $"%O{source}: Invalid period"
         | Conflict (key, sources) ->
-            let names = sources |> List.map string |> String.concat ", "
-            $"Conflict for {describe key} in {names}. All versions excluded."
-        | ReporterError (key, source, message) -> $"{source}: {describe key} reported {quote message}"
+            let names = sources |> List.map (fun s -> s.ToString ()) |> String.concat ", "
+            $"Conflict for %s{describe key} in %s{names}. All versions excluded."
+        | ReporterError (key, source, message) -> $"%O{source}: %s{describe key} reported %s{quote message}"
         | Overlap (left, a, right, b) ->
-            $"Overlap for {describe left} ({a}) and {quote right.Id} ({b}). Counts may include repeated observations."
+            $"Overlap for %s{describe left} (%O{a}) and %s{quote right.Id} (%O{b}). Counts may include repeated observations."
 
     let private timestamp (t : DateTimeOffset) =
         t.UtcDateTime.ToString ("u", CultureInfo.InvariantCulture)
@@ -90,15 +90,15 @@ module Program =
             record.AuthResults.Dkim
             |> List.map (fun d ->
                 let selector = d.Selector |> Option.map quote |> Option.defaultValue "-"
-                $"{quote d.Domain}/{selector}={d.Result}"
+                $"%s{quote d.Domain}/%s{selector}=%O{d.Result}"
             )
 
         let spf =
-            record.AuthResults.Spf |> List.map (fun s -> $"{quote s.Domain}={s.Result}")
+            record.AuthResults.Spf |> List.map (fun s -> $"%s{quote s.Domain}=%O{s.Result}")
 
-        let reasons = policy.Reason |> List.map (fun reason -> string reason.Type)
+        let reasons = policy.Reason |> List.map (fun reason -> reason.Type.ToString ())
         let show values = String.concat ", " values
-        $"aligned DKIM={policy.Dkim} SPF={policy.Spf} disposition={policy.Disposition} overrides=[{show reasons}] DKIM=[{show dkim}] SPF=[{show spf}]"
+        $"aligned DKIM=%O{policy.Dkim} SPF=%O{policy.Spf} disposition=%O{policy.Disposition} overrides=[%s{show reasons}] DKIM=[%s{show dkim}] SPF=[%s{show spf}]"
 
     let private describeRoute (found : Routes.Evidence) =
         let route = found.Route
