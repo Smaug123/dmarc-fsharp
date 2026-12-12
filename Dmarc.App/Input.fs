@@ -39,18 +39,7 @@ module Input =
 
     let private parseReport (doc : XmlDocument) =
         try
-            if doc.DocumentElement.LocalName <> "feedback" then
-                Error InvalidReport
-            else
-                let report = Feedback.ofXml doc.DocumentElement
-
-                if
-                    report.Records.IsEmpty
-                    || report.Records |> List.exists (fun record -> record.Row.Count <= 0)
-                then
-                    Error InvalidReport
-                else
-                    Ok report
+            Ok (Feedback.ofXml doc.DocumentElement)
         with
         // The legacy parser reports invalid fields via failwith, Parse and FromUnixTimeSeconds.
         | Failure _

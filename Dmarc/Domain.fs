@@ -31,8 +31,8 @@ type ReportMetadata =
     {
         OrgName : string option
         Email : string
-        /// Mandatory according to the RFC, but Microsoft doesn't provide it
-        ExtraContactInfo : Uri option
+        ExtraContactInfo : string option
+        Generator : string option
         ReportId : string
         DateRange : DateRange
         Error : string list
@@ -45,6 +45,7 @@ type ReportMetadata =
         let mutable orgName = None
         let mutable email = None
         let mutable extraContactInfo = None
+        let mutable generator = None
         let mutable reportId = None
         let mutable dateRange = None
         let mutable errors = ResizeArray ()
@@ -65,14 +66,18 @@ type ReportMetadata =
                 | Some v2 -> failwith $"Duplicate values for reportId, %s{v2} and %s{v}"
             | OneChildNode "extra_contact_info" (NoChildrenNode v) ->
                 match extraContactInfo with
-                | None -> extraContactInfo <- Some (Uri v)
+                | None -> extraContactInfo <- Some v
                 | Some v2 -> failwith $"Duplicate values for extra_contact_info, %O{v2} and %s{v}"
+            | OneChildNode "generator" (NoChildrenNode v) when generator.IsNone -> generator <- Some v
             | NodeWithChildren "date_range" ->
                 match dateRange with
                 | None -> dateRange <- Some (DateRange.ofXml i)
                 | Some v2 -> failwith $"Duplicate values for date_range, %O{v2} and %s{i.InnerText}"
             | OneChildNode "error" (NoChildrenNode v) -> errors.Add v
             | _ -> failwith $"Unrecognised node %s{i.Name}: %s{i.InnerText}"
+
+        if isCurrent node && orgName.IsNone then
+            failwith "Missing reporting organisation"
 
         let email =
             email |> Option.defaultWith (fun () -> failwith "expected email, got none")
@@ -90,6 +95,7 @@ type ReportMetadata =
             OrgName = orgName
             Email = email
             ExtraContactInfo = extraContactInfo
+            Generator = generator
             ReportId = reportId
             DateRange = dateRange
         }
@@ -105,19 +111,39 @@ type Alignment =
         | _ -> failwith $"Didn't recognise alignment %s{s}"
 
 [<RequireQualifiedAccess>]
+type DomainPolicy =
+    | None
+    | Quarantine
+    | Reject
+
+    static member ofString (value : string) =
+        match value with
+        | "none" -> DomainPolicy.None
+        | "quarantine" -> DomainPolicy.Quarantine
+        | "reject" -> DomainPolicy.Reject
+        | _ -> failwith "Unknown published DMARC policy"
+
+type DiscoveryMethod =
+    | PublicSuffixList
+    | TreeWalk
+
+[<RequireQualifiedAccess>]
 type Disposition =
+    | Pass
     | None
     | Quarantine
     | Reject
 
     override this.ToString () =
         match this with
+        | Disposition.Pass -> "pass"
         | Disposition.None -> "none"
         | Disposition.Quarantine -> "quarantine"
         | Disposition.Reject -> "reject"
 
     static member ofString (s : string) : Disposition =
         match s with
+        | "pass" -> Disposition.Pass
         | "none" -> Disposition.None
         | "quarantine" -> Disposition.Quarantine
         | "reject" -> Disposition.Reject
@@ -128,10 +154,12 @@ type PolicyPublished =
         Domain : string
         DkimAlignment : Alignment option
         SpfAlignment : Alignment option
-        Policy : Disposition
-        /// Mandated by RFC-7489 but Yahoo doesn't send it
-        SubdomainPolicy : Disposition option
-        Percentage : int
+        Policy : DomainPolicy
+        SubdomainPolicy : DomainPolicy option
+        NonexistentSubdomainPolicy : DomainPolicy option
+        Discovery : DiscoveryMethod option
+        Testing : bool option
+        Percentage : int option
         /// Mandated by RFC-7489 but absent from Google's response.
         FailureOptions : string option
     }
@@ -145,6 +173,9 @@ type PolicyPublished =
         let mutable spfAlignment = None
         let mutable policy = None
         let mutable subdomainPolicy = None
+        let mutable nonexistent = None
+        let mutable discovery = None
+        let mutable testing = None
         let mutable percentage = None
         let mutable failureOptions = None
 
@@ -164,13 +195,13 @@ type PolicyPublished =
                 | Some v2 -> failwith $"spfAlignment appeared twice, values %O{v2} and %s{v}"
             | OneChildNode "p" (NoChildrenNode v) ->
                 match policy with
-                | None -> policy <- Some (Disposition.ofString v)
+                | None -> policy <- Some (DomainPolicy.ofString v)
                 | Some v2 -> failwith $"policy appeared twice, values %O{v2} and %s{v}"
             | OneChildNode "sp" (NoChildrenNode v) ->
                 match subdomainPolicy with
-                | None -> subdomainPolicy <- Some (Disposition.ofString v)
+                | None -> subdomainPolicy <- Some (DomainPolicy.ofString v)
                 | Some v2 -> failwith $"subdomain policy appeared twice, values %O{v2} and %s{v}"
-            | OneChildNode "pct" (NoChildrenNode (Int v)) ->
+            | OneChildNode "pct" (NoChildrenNode (Int v)) when v >= 0 && v <= 100 ->
                 match percentage with
                 | None -> percentage <- Some v
                 | Some v2 -> failwith $"percentage appeared twice, values %i{v2} and %i{v}"
@@ -178,9 +209,20 @@ type PolicyPublished =
                 match failureOptions with
                 | None -> failureOptions <- Some v
                 | Some v2 -> failwith $"failure options appeared twice, values %s{v2} and %s{v}"
-            | OneChildNode "np" (NoChildrenNode _) ->
-                // RFC-7489 doesn't mention this but Google returns it
-                ()
+            | OneChildNode "np" (NoChildrenNode v) when nonexistent.IsNone ->
+                nonexistent <- Some (DomainPolicy.ofString v)
+            | OneChildNode "testing" (NoChildrenNode v) when testing.IsNone ->
+                testing <-
+                    match v with
+                    | "y" -> Some true
+                    | "n" -> Some false
+                    | _ -> failwith "Unknown testing value"
+            | OneChildNode "discovery_method" (NoChildrenNode v) when discovery.IsNone ->
+                discovery <-
+                    match v with
+                    | "psl" -> Some PublicSuffixList
+                    | "treewalk" -> Some TreeWalk
+                    | _ -> failwith "Unknown policy discovery method"
             | _ -> failwith $"Unrecognised node: %s{i.Name}, %s{i.InnerText}"
 
         let domain =
@@ -189,9 +231,8 @@ type PolicyPublished =
         let policy =
             policy |> Option.defaultWith (fun () -> failwith "expected policy, got none")
 
-        let percentage =
-            percentage
-            |> Option.defaultWith (fun () -> failwith "expected percentage, got none")
+        if percentage.IsNone && not (isCurrent node) then
+            failwith "Missing percentage in legacy policy"
 
         {
             Domain = domain
@@ -199,6 +240,9 @@ type PolicyPublished =
             SpfAlignment = spfAlignment
             Policy = policy
             SubdomainPolicy = subdomainPolicy
+            NonexistentSubdomainPolicy = nonexistent
+            Discovery = discovery
+            Testing = testing
             Percentage = percentage
             FailureOptions = failureOptions
         }
@@ -219,6 +263,7 @@ type DmarcResult =
         | _ -> failwith $"Unrecognised DMARC result: %s{s}"
 
 type PolicyOverride =
+    | PolicyTestMode
     | Forwarded
     | SampledOut
     | TrustedForwarder
@@ -229,6 +274,7 @@ type PolicyOverride =
     static member ofString (s : string) : PolicyOverride =
         match s with
         | "forwarded" -> PolicyOverride.Forwarded
+        | "policy_test_mode" -> PolicyOverride.PolicyTestMode
         | "sampled_out" -> PolicyOverride.SampledOut
         | "trusted_forwarder" -> PolicyOverride.TrustedForwarder
         | "mailing_list" -> PolicyOverride.MailingList
@@ -350,7 +396,7 @@ type Row =
                 match source with
                 | None -> source <- Some (IPAddress.Parse v)
                 | Some v2 -> failwith $"source appeared twice, values %O{v2} and %s{v}"
-            | OneChildNode "count" (NoChildrenNode (Int v)) ->
+            | OneChildNode "count" (NoChildrenNode (Int v)) when v > 0 ->
                 match count with
                 | None -> count <- Some v
                 | Some v2 -> failwith $"count appeared twice, values %i{v2} and %i{v}"
@@ -511,6 +557,9 @@ type DkimAuthResult =
         let result =
             result |> Option.defaultWith (fun () -> failwith "expected result, got none")
 
+        if isCurrent node && selector.IsNone then
+            failwith "Missing DKIM selector"
+
         {
             Domain = domain
             Selector = selector
@@ -535,6 +584,7 @@ type SpfDomainScope =
 
 [<RequireQualifiedAccess>]
 type SpfResult =
+    | Policy
     | None
     | Neutral
     | Pass
@@ -547,6 +597,7 @@ type SpfResult =
         match this with
         | SpfResult.None -> "none"
         | SpfResult.Neutral -> "neutral"
+        | SpfResult.Policy -> "policy"
         | SpfResult.Pass -> "pass"
         | SpfResult.Fail -> "fail"
         | SpfResult.SoftFail -> "softfail"
@@ -557,6 +608,7 @@ type SpfResult =
         match s with
         | "none" -> SpfResult.None
         | "neutral" -> SpfResult.Neutral
+        | "policy" -> SpfResult.Policy
         | "pass" -> SpfResult.Pass
         | "fail" -> SpfResult.Fail
         | "softfail" -> SpfResult.SoftFail
@@ -572,6 +624,7 @@ type SpfAuthResult =
         /// Mandatory according to the RFC, but not supplied by Google
         Scope : SpfDomainScope option
         Result : SpfResult
+        HumanResult : string option
     }
 
     override this.ToString () =
@@ -588,6 +641,7 @@ type SpfAuthResult =
 
         let mutable domain = None
         let mutable scope = None
+        let mutable humanResult = None
         let mutable result = None
 
         for i in node.ChildNodes do
@@ -600,10 +654,11 @@ type SpfAuthResult =
                 match result with
                 | None -> result <- Some (SpfResult.ofString v)
                 | Some v2 -> failwith $"result appeared twice, values %O{v2} and %s{v}"
+            | OneChildNode "human_result" (NoChildrenNode v) when humanResult.IsNone -> humanResult <- Some v
             | OneChildNode "scope" (NoChildrenNode v) ->
                 match scope with
                 | None -> scope <- Some (SpfDomainScope.ofString v)
-                | Some v2 -> failwith $"human_result appeared twice, values %O{v2} and %s{v}"
+                | Some v2 -> failwith $"scope appeared twice, values %O{v2} and %s{v}"
             | _ -> failwith $"unrecognised node: %s{i.Name}, %s{i.InnerText}"
 
         let domain =
@@ -615,49 +670,40 @@ type SpfAuthResult =
         {
             Domain = domain
             Scope = scope
+            HumanResult = humanResult
             Result = result
         }
 
 type AuthResult =
     {
         Dkim : DkimAuthResult list
-        SpfHead : SpfAuthResult
-        SpfTail : SpfAuthResult list
+        Spf : SpfAuthResult list
     }
 
     override this.ToString () =
-        let tail = this.SpfTail |> Seq.map string<SpfAuthResult> |> String.concat ", "
-        let spf = this.SpfHead.ToString () + if tail = "" then "" else $", %s{tail}"
+        let spf = this.Spf |> Seq.map string<SpfAuthResult> |> String.concat ", "
         let dkim = this.Dkim |> Seq.map string<DkimAuthResult> |> String.concat ", "
         $"[%s{spf} ||| %s{dkim}]"
 
     static member ofXml (node : XmlNode) : AuthResult =
-        if not node.HasChildNodes then
-            failwith "expected auth result to have children, but it did not"
-
         let dkim = ResizeArray ()
-        let mutable spfHead = None
-        let spfTail = ResizeArray ()
+        let spf = ResizeArray ()
 
         for i in node.ChildNodes do
             match i with
             | NodeWithChildren "dkim" -> dkim.Add (DkimAuthResult.ofXml i)
-            | NodeWithChildren "spf" ->
-                let v = SpfAuthResult.ofXml i
+            | NodeWithChildren "spf" -> spf.Add (SpfAuthResult.ofXml i)
+            | _ -> failwith "Unknown authentication result"
 
-                match spfHead with
-                | None -> spfHead <- Some v
-                | Some _ -> spfTail.Add v
-            | _ -> failwith $"unrecognised node: %s{i.Name}, %s{i.InnerText}"
-
-        let spfHead =
-            spfHead
-            |> Option.defaultWith (fun () -> failwith "expected spf to have at least one element, got none")
+        if
+            isCurrent node
+            && (spf.Count > 1 || spf |> Seq.exists (fun s -> s.Scope = Some Helo))
+        then
+            failwith "Expected at most one MAIL FROM SPF result"
 
         {
-            Dkim = dkim |> Seq.toList
-            SpfHead = spfHead
-            SpfTail = spfTail |> Seq.toList
+            Dkim = List.ofSeq dkim
+            Spf = List.ofSeq spf
         }
 
 type Record =
@@ -680,6 +726,7 @@ type Record =
 
         for i in node.ChildNodes do
             match i with
+            | NamedNoChildren "auth_results"
             | NodeWithChildren "auth_results" ->
                 match authResult with
                 | None -> authResult <- Some (AuthResult.ofXml i)
@@ -692,6 +739,7 @@ type Record =
                 match identifiers with
                 | None -> identifiers <- Some (Identifier.ofXml i)
                 | Some v2 -> failwith $"identifiers appeared twice, values %O{v2} and %s{i.InnerText}"
+            | _ when isCurrent node && i.NamespaceURI <> "" && not (isCurrent i) -> ()
             | _ -> failwith $"unrecognised node: %s{i.Name}, %s{i.InnerText}"
 
         let row = row |> Option.defaultWith (fun () -> failwith "expected row, got none")
@@ -721,16 +769,22 @@ type Feedback =
     }
 
     static member ofXml (node : XmlNode) : Feedback =
-        if not node.HasChildNodes then
-            failwith "expected record result to have children, but it did not"
+        if
+            node.LocalName <> "feedback"
+            || (node.NamespaceURI <> "" && not (isCurrent node))
+        then
+            failwith "Unknown feedback root or namespace"
 
         let mutable version = None
+        let mutable seenExtension = false
         let mutable reportMetadata = None
         let mutable policyPublished = None
         let records = ResizeArray ()
 
         for i in node.ChildNodes do
             match i with
+            | NamedNoChildren "extension"
+            | NodeWithChildren "extension" when isCurrent node && not seenExtension -> seenExtension <- true
             | NodeWithChildren "record" -> records.Add (Record.ofXml i)
             | NodeWithChildren "policy_published" ->
                 match policyPublished with
@@ -742,9 +796,13 @@ type Feedback =
                 | Some v2 -> failwith $"report_metadata appeared twice, values %O{v2} and %s{i.InnerText}"
             | OneChildNode "version" (NoChildrenNode v) ->
                 match version with
+                | None when isCurrent node && v <> "1.0" -> failwith "Unknown feedback version"
                 | None -> version <- Some v
                 | Some v2 -> failwith $"version appeared twice, values %O{v2} and %s{v}"
             | _ -> failwith $"unrecognised node: %s{i.Name}, %s{i.InnerText}"
+
+        if records.Count = 0 then
+            failwith "Missing records"
 
         let policyPublished =
             policyPublished

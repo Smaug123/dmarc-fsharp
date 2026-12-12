@@ -39,7 +39,8 @@ module TestParse =
         {
             OrgName = Some "google.com"
             Email = "noreply-dmarc-support@google.com"
-            ExtraContactInfo = Some (Uri "https://support.google.com/a/answer/2466580")
+            ExtraContactInfo = Some "https://support.google.com/a/answer/2466580"
+            Generator = None
             ReportId = "12345678901234567890"
             DateRange = expectedDateRange
             Error = []
@@ -67,9 +68,12 @@ module TestParse =
             Domain = "example.com"
             DkimAlignment = Some Alignment.Relaxed
             SpfAlignment = Some Alignment.Relaxed
-            Policy = Disposition.None
-            SubdomainPolicy = Some Disposition.None
-            Percentage = 100
+            Policy = DomainPolicy.None
+            SubdomainPolicy = Some DomainPolicy.None
+            NonexistentSubdomainPolicy = Some DomainPolicy.None
+            Discovery = None
+            Testing = None
+            Percentage = Some 100
             FailureOptions = None
         }
 
@@ -194,6 +198,7 @@ module TestParse =
             Domain = "example.com"
             Scope = None
             Result = SpfResult.Pass
+            HumanResult = None
         }
 
     [<Test>]
@@ -216,8 +221,7 @@ module TestParse =
     let expectedAuthResults =
         {
             Dkim = [ expectedDkim ]
-            SpfHead = expectedSpf
-            SpfTail = []
+            Spf = [ expectedSpf ]
         }
 
     [<Test>]
