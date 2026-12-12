@@ -4,27 +4,40 @@ open System.Xml
 
 [<AutoOpen>]
 module internal XmlPatterns =
+    [<Literal>]
+    let CurrentNamespace = "urn:ietf:params:xml:ns:dmarc-2.0"
+
+    let isCurrent (node : XmlNode) = node.NamespaceURI = CurrentNamespace
+
+    let private named name (node : XmlNode) =
+        node.NodeType = XmlNodeType.Element
+        && node.LocalName = name
+        && node.NamespaceURI = node.ParentNode.NamespaceURI
+
 
     [<return : Struct>]
     let (|NodeWithChildren|_|) (expectedName : string) (node : XmlNode) : unit voption =
-        if node.Name = expectedName && node.HasChildNodes then
+        if named expectedName node && node.HasChildNodes then
             ValueSome ()
         else
             ValueNone
 
     let (|OneChildNode|_|) (expectedName : string) (node : XmlNode) : XmlNode option =
-        if node.Name = expectedName && node.HasChildNodes && node.ChildNodes.Count = 1 then
+        if named expectedName node && node.HasChildNodes && node.ChildNodes.Count = 1 then
             Some (node.FirstChild)
         else
             None
 
     let (|NoChildrenNode|_|) (node : XmlNode) : string option =
-        if node.HasChildNodes then None else Some node.Value
+        match node.NodeType with
+        | XmlNodeType.Text
+        | XmlNodeType.CDATA when not (System.String.IsNullOrWhiteSpace node.Value) -> Some node.Value
+        | _ -> None
 
     [<return : Struct>]
     let (|NamedNoChildren|_|) (name : string) (node : XmlNode) : unit voption =
         if node.HasChildNodes then ValueNone
-        elif node.Name = name then ValueSome ()
+        elif named name node then ValueSome ()
         else ValueNone
 
     [<return : Struct>]
