@@ -36,6 +36,41 @@ nix run . -- ./reports example.org reports@example.org \
   32 levels of XML. Keep output private. It includes filenames, IP addresses,
   domains, selectors, report IDs and any policy error text from reporters.
 
+## Identify expected sending routes
+
+Copy the [synthetic configuration](Dmarc.Test/routes.example.json) to a private
+location outside the checkout and mailbox. Edit it to describe your senders,
+then pass the file at runtime. You can combine `--config` with the replay options.
+
+```sh
+nix run . -- ./reports example.com reports@example.com \
+  --config "$HOME/.config/dmarc/routes.json"
+```
+
+The JSON file has three fields.
+
+* `policyDomain` must match the command-line domain. Use ASCII domain names.
+* Each entry in `routes` names a `direct` sender, `forwarder` or `mailing-list`.
+  Its `from` is the exact visible From domain, compared without regard to case.
+  List the sender's IPv4 or IPv6 networks in `sources`. Use network base
+  addresses in CIDR notation, with `/32` or `/128` for a single address.
+* Each entry in `reporters` names a receiver, its expected report email
+  From domain and whether it sends reports regularly. Use `[]` if unknown.
+  These expectations are listed separately. Offline replay cannot verify
+  the sender of a report.
+
+For each route, `required` lists the alignment checks you expect to pass
+(`dkim`, `spf` or both). Only forwarders and lists may use `[]`. Optional
+`signers` describe expected signing domains and selectors. Omit a selector
+to allow any key for that domain, or list both keys during rotation.
+
+The inventory identifies a route by From domain and source IP alone. If DKIM
+disappears, you can still see which route sent the mail and which checks you
+expected. Within one route the inventory shows the most specific matching
+range. If several routes match, it shows every candidate as `ambiguous`.
+An unknown sender is `unmatched`. Neither case changes the counts or exit
+status. Keep the output private as it includes your configured expectations.
+
 ## Interpret the result
 
 The summary weights rows by message count. Either aligned DKIM or aligned SPF
@@ -51,7 +86,7 @@ IDs are flagged and counted in full, so totals can include repeated observations
 | Exit | Meaning |
 | --- | --- |
 | 0 | Scan completed without input warnings. Zero observations means mail health is unknown. |
-| 1 | Invalid arguments or unreadable mailbox. |
+| 1 | Invalid arguments, unreadable mailbox, or unreadable or invalid configuration. |
 | 2 | Review stderr for rejected inputs, conflicts, overlaps or reporter warnings. Stdout contains the usable observations. |
 
 Authentication failures are observations. They do not change the exit status.

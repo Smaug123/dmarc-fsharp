@@ -1,0 +1,35 @@
+{
+  "policyDomain": "example.com",
+  "reporters": [
+    { "name": "primary", "from": "reports.example.net", "regular": true },
+    { "name": "occasional", "from": "reports.example.org", "regular": false }
+  ],
+  "routes": [
+    {
+      "name": "personal",
+      "kind": "direct",
+      "from": "example.com",
+      "sources": ["192.0.2.0/24", "2001:db8:1::/48"],
+      "required": ["dkim", "spf"],
+      "signers": [
+        { "domain": "example.com", "selector": "old" },
+        { "domain": "example.com", "selector": "new" }
+      ]
+    },
+    {
+      "name": "forwarding",
+      "kind": "forwarder",
+      "from": "example.com",
+      "sources": ["198.51.100.7/32"],
+      "required": ["dkim"],
+      "signers": [{ "domain": "example.com" }]
+    },
+    {
+      "name": "discussion",
+      "kind": "mailing-list",
+      "from": "example.com",
+      "sources": ["2001:db8:2::1/128"],
+      "required": []
+    }
+  ]
+}
