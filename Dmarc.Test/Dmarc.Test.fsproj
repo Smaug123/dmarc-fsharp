@@ -10,6 +10,7 @@
     <ItemGroup>
         <Compile Include="EmbeddedResource.fs" />
         <Compile Include="TestParse.fs" />
+        <Compile Include="Mailbox.fs" />
         <EmbeddedResource Include="example.xml" />
     </ItemGroup>
 
@@ -22,6 +23,7 @@
 
     <ItemGroup>
       <ProjectReference Include="..\Dmarc\Dmarc.fsproj" />
+      <ProjectReference Include="..\Dmarc.App\Dmarc.App.fsproj" />
     </ItemGroup>
 
 </Project>
