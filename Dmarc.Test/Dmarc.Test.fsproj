@@ -12,6 +12,7 @@
         <Compile Include="TestParse.fs" />
         <Compile Include="Mailbox.fs" />
         <Compile Include="TestSummary.fs" />
+        <Compile Include="TestInput.fs" />
         <EmbeddedResource Include="example.xml" />
     </ItemGroup>
 
