@@ -58,6 +58,17 @@
           testProjectFile = "./Dmarc.Test/Dmarc.Test.fsproj";
           nugetDeps = ./nix/deps.json; # `nix build .#default.fetch-deps && ./result` and put the result here
           doCheck = true;
+          # F# reserves space in the DLL for the *original* PDB path, even with
+          # PathMap. On Darwin the build directory varies in length. Keep the
+          # source path length fixed as well as mapping it in the debug data.
+          postUnpack = ''
+            fixedRoot=$(printf "source-%0*d" "$((96 - ''${#PWD}))" 0)
+            mv "$sourceRoot" "$fixedRoot"
+            sourceRoot="$fixedRoot"
+          '';
+          preBuild = ''
+            dotnetBuildFlags+=("-p:PathMap=$PWD=/_")
+          '';
           # Avoid the .App suffix. On macOS it caused both the launcher and its wrapper to exit with SIGKILL.
           meta.mainProgram = "dmarc";
           postInstall = ''
