@@ -45,14 +45,11 @@ type Review =
 
 [<RequireQualifiedAccess>]
 module Replay =
-    let private key (report : Feedback) =
-        let metadata = report.ReportMetadata
-        let reporter = defaultArg metadata.OrgName metadata.Email
-
+    let private key reporter (report : Feedback) =
         {
-            Reporter = reporter.Trim().ToLowerInvariant ()
+            Reporter = reporter
             Domain = report.PolicyPublished.Domain.ToLowerInvariant ()
-            Id = metadata.ReportId
+            Id = report.ReportMetadata.ReportId
         }
 
     // Ordering in a report is immaterial. Keep repeated records and signatures.
@@ -107,7 +104,11 @@ module Replay =
                 | None -> longest <- Some report
         ]
 
-    let analyse (domain : string) (window : Window) (inputs : (Source * Result<Feedback, InputError>) list) =
+    let internal reconcile
+        (domain : string)
+        (window : Window)
+        (inputs : (Source * Result<string * Feedback, InputError>) list)
+        =
         let findings = ResizeArray ()
 
         let eligible =
@@ -117,7 +118,7 @@ module Replay =
                 | source, Error reason ->
                     findings.Add (RejectedInput (source, reason))
                     None
-                | source, Ok report ->
+                | source, Ok (reporter, report) ->
                     let period = report.ReportMetadata.DateRange
 
                     if
@@ -134,7 +135,7 @@ module Replay =
                     else
                         Some
                             {
-                                Key = key report
+                                Key = key reporter report
                                 Source = source
                                 Report = canonical report
                             }
@@ -169,3 +170,13 @@ module Replay =
             Reports = reports
             Findings = findings |> Seq.sort |> Seq.toList
         }
+
+    let analyse domain window (inputs : (Source * Result<Feedback, InputError>) list) =
+        let unverified (report : Feedback) =
+            let metadata = report.ReportMetadata
+            let reporter = defaultArg metadata.OrgName metadata.Email
+            reporter.Trim().ToLowerInvariant (), report
+
+        inputs
+        |> List.map (fun (source, result) -> source, Result.map unverified result)
+        |> reconcile domain window

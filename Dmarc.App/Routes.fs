@@ -87,71 +87,7 @@ module Routes =
         | [ matched ] -> Matched matched
         | candidates -> Ambiguous candidates
 
-    // Only include schema paths in diagnostics. Configuration values stay private.
-    exception private InvalidConfig of string
-
-    let private invalid path reason =
-        raise (InvalidConfig $"%s{path}: %s{reason}")
-
-    let private fields path required optional (item : JsonElement) =
-        if item.ValueKind <> JsonValueKind.Object then
-            invalid path "expected an object"
-
-        let values =
-            item.EnumerateObject ()
-            |> Seq.map (fun prop -> prop.Name, prop.Value)
-            |> Map.ofSeq
-
-        for name in required do
-            if not (values.ContainsKey name) then
-                invalid path $"missing field %s{name}"
-
-        if
-            values
-            |> Map.exists (fun name _ -> not (List.contains name required || List.contains name optional))
-        then
-            invalid path "unexpected field"
-
-        values
-
-    let private items path read (item : JsonElement) =
-        if item.ValueKind <> JsonValueKind.Array then
-            invalid path "expected an array"
-
-        item.EnumerateArray ()
-        |> Seq.mapi (fun i -> read $"%s{path}[%i{i}]")
-        |> Seq.toList
-
-    let private uniqueBy path key values =
-        if (List.distinctBy key values).Length <> values.Length then
-            invalid path "duplicate entry"
-
-        values
-
-    let private text path (item : JsonElement) =
-        if item.ValueKind <> JsonValueKind.String then
-            invalid path "expected a string"
-
-        let s = item.GetString ()
-
-        if s = "" || s <> s.Trim () || String.exists Char.IsControl s then
-            invalid path "expected nonempty text without padding or control characters"
-
-        s
-
-    let private domain path item =
-        let name = text path item
-
-        let validLabel (label : string) =
-            label.Length > 0
-            && label.Length <= 63
-            && not (label.StartsWith '-' || label.EndsWith '-')
-            && String.forall (fun c -> Char.IsAsciiLetterOrDigit c || c = '-') label
-
-        if name.Length > 253 || not (Array.forall validLabel (name.Split '.')) then
-            invalid path "expected an ASCII domain name"
-
-        name.ToLowerInvariant ()
+    open ConfigJson
 
     let private network path item =
         let value = text path item
@@ -236,24 +172,18 @@ module Routes =
                 | _ -> invalid $"%s{path}.regular" "expected true or false"
         }
 
-    let parse policyDomain (json : string) =
-        try
-            use document =
-                JsonDocument.Parse (json, JsonDocumentOptions (AllowDuplicateProperties = false))
+    let parse policyDomain json =
+        ConfigJson.parse
+            json
+            (fun root ->
+                let obj =
+                    fields "configuration" [ "policyDomain" ; "routes" ; "reporters" ] [ "expectedPolicy" ] root
 
-            let obj =
-                fields
-                    "configuration"
-                    [ "policyDomain" ; "routes" ; "reporters" ]
-                    [ "expectedPolicy" ]
-                    document.RootElement
+                let policy = domain "policyDomain" obj.["policyDomain"]
 
-            let policy = domain "policyDomain" obj.["policyDomain"]
+                if not (String.Equals (policyDomain, policy, StringComparison.OrdinalIgnoreCase)) then
+                    invalid "policyDomain" "does not match the requested domain"
 
-            if not (String.Equals (policyDomain, policy, StringComparison.OrdinalIgnoreCase)) then
-                invalid "policyDomain" "does not match the requested domain"
-
-            Ok
                 {
                     ExpectedPolicy =
                         Map.tryFind "expectedPolicy" obj
@@ -274,8 +204,4 @@ module Routes =
                         |> uniqueBy "reporters" (fun r -> r.FromDomain)
                         |> List.sortBy (fun r -> r.Name)
                 }
-        with
-        | InvalidConfig message -> Error message
-        | :? JsonException -> Error "invalid JSON or duplicate property"
-        // JsonDocument can defer decoding malformed escapes until a property name or value is read.
-        | :? InvalidOperationException -> Error "invalid JSON string"
+            )

@@ -4,11 +4,18 @@ open System
 open System.Buffers.Binary
 open System.IO
 open System.IO.Compression
+open System.Security.Cryptography
 open System.Xml
 open Dmarc
 open MimeKit
 
 type InputError =
+    | MissingDelivery
+    | MissingMessage
+    | NoDmarcPass
+    | UnknownReporter
+    | WrongRecipient
+    | DigestMismatch
     | MessageTooLarge
     | InvalidMessage
     | NoAttachment
@@ -130,76 +137,99 @@ module Input =
         message.To.Mailboxes |> Seq.exists (fun mailbox -> mailbox.Address = address)
         || message.Headers.["X-Original-To"] = address
 
-    let private readFile address received (file : FileInfo) =
-        let source =
-            {
-                File = file.Name
-                Part = None
-                Received = received
-            }
-
+    let private parseMessage (source : Source) address (stream : Stream) =
         let reject reason = [ source, Error reason ]
-        use stream = file.OpenRead ()
+        let options = ParserOptions (MaxMimeDepth = 16)
 
-        if stream.Length > int64 maxBytes then
-            reject MessageTooLarge
-        else
-            let options = ParserOptions (MaxMimeDepth = 16)
+        try
+            use message = MimeMessage.Load (options, stream, true)
 
-            try
-                use message = MimeMessage.Load (options, stream, true)
+            if address |> Option.exists (fun a -> not (addressedTo a message)) then
+                []
+            elif message.BodyParts |> Seq.truncate (maxParts + 1) |> Seq.length > maxParts then
+                reject TooManyParts
+            else
+                let parts =
+                    message.BodyParts
+                    |> Seq.filter (fun part ->
+                        part.IsAttachment
+                        || match part.ContentType.MimeType.ToLowerInvariant () with
+                           | "text/xml"
+                           | "application/xml"
+                           | "application/zip"
+                           | "application/gzip" -> true
+                           | _ -> false
+                    )
+                    |> Seq.toList
 
-                if not (addressedTo address message) then
-                    []
-                elif message.BodyParts |> Seq.truncate (maxParts + 1) |> Seq.length > maxParts then
-                    reject TooManyParts
+                if parts.IsEmpty then
+                    reject NoAttachment
                 else
-                    let parts =
-                        message.BodyParts
-                        |> Seq.filter (fun part ->
-                            part.IsAttachment
-                            || match part.ContentType.MimeType.ToLowerInvariant () with
-                               | "text/xml"
-                               | "application/xml"
-                               | "application/zip"
-                               | "application/gzip" -> true
-                               | _ -> false
-                        )
-                        |> Seq.toList
+                    parts
+                    |> List.mapi (fun i part ->
+                        let result =
+                            match part with
+                            | :? MimePart as p when not (isNull p.Content) -> decode p
+                            | _ -> Error InvalidMessage
 
-                    if parts.IsEmpty then
-                        reject NoAttachment
-                    else
-                        parts
-                        |> List.mapi (fun i part ->
-                            let result =
-                                match part with
-                                | :? MimePart as p when not (isNull p.Content) -> decode p
-                                | _ -> Error InvalidMessage
+                        { source with
+                            Part = Some (i + 1)
+                        },
+                        result
+                    )
+        with :? FormatException ->
+            reject InvalidMessage
 
-                            { source with
-                                Part = Some (i + 1)
-                            },
-                            result
-                        )
-            with :? FormatException ->
-                reject InvalidMessage
-
-    let read address receivedBy (directory : DirectoryInfo) =
+    let internal files (directory : DirectoryInfo) =
         directory.EnumerateFileSystemInfos ()
         |> Seq.sortBy (fun entry -> entry.Name)
-        |> Seq.collect (fun entry ->
-            match entry with
-            | :? FileInfo as file when isNull file.LinkTarget ->
-                match receivedBy with
-                | None -> readFile address None file
-                | Some cutoff ->
-                    let received = DateTimeOffset file.LastWriteTimeUtc
-
-                    if received <= cutoff then
-                        readFile address (Some received) file
-                    else
-                        []
+        |> Seq.map (
+            function
+            | :? FileInfo as file when isNull file.LinkTarget -> file
             | _ -> raise (IOException "Expected a flat folder containing only message files")
         )
         |> Seq.toList
+
+    let internal readDelivered (file : FileInfo) source digest =
+        use stream = file.OpenRead ()
+        let length = stream.Length
+
+        if length > int64 maxBytes then
+            [ source, Error MessageTooLarge ]
+        else
+            // Parse exactly the bytes checked against the collector's digest, even if the file changes.
+            let bytes = Array.zeroCreate<byte> (int length)
+            stream.ReadExactly (bytes.AsSpan ())
+
+            if
+                stream.ReadByte () <> -1
+                || Convert.ToHexString (SHA256.HashData bytes) <> digest
+            then
+                [ source, Error DigestMismatch ]
+            else
+                use buffer = new MemoryStream (bytes, false)
+                parseMessage source None buffer
+
+    let read address receivedBy directory =
+        files directory
+        |> List.collect (fun file ->
+            let received =
+                receivedBy |> Option.map (fun _ -> DateTimeOffset file.LastWriteTimeUtc)
+
+            if received > receivedBy then
+                []
+            else
+                let source =
+                    {
+                        File = file.Name
+                        Part = None
+                        Received = received
+                    }
+
+                use stream = file.OpenRead ()
+
+                if stream.Length > int64 maxBytes then
+                    [ source, Error MessageTooLarge ]
+                else
+                    parseMessage source (Some address) stream
+        )

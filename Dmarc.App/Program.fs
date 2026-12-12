@@ -7,63 +7,59 @@ open System.Text.Json
 open Dmarc
 
 module Program =
-    let private parseCutoff (value : string) =
-        match
-            DateTimeOffset.TryParseExact (
-                value,
-                "yyyy-MM-dd'T'HH:mm:ss'Z'",
-                CultureInfo.InvariantCulture,
-                DateTimeStyles.AssumeUniversal
-            )
-        with
-        | true, time -> Some time
-        | false, _ -> None
+    type private Command =
+        | Offline of config : (string * bool) option * window : Window * receivedBy : DateTimeOffset option
+        | Unattended of
+            config : string *
+            manifest : string *
+            after : DateTimeOffset *
+            cutoff : DateTimeOffset *
+            replay : bool
 
-    let private options args =
-        let rec loop cutoff days fromMtime config findings remaining =
+    let private options now args =
+        let rec loop cutoff days fromMtime config findings manifest remaining =
             match remaining with
             | "--config" :: path :: rest when Option.isNone config && not (String.IsNullOrWhiteSpace path) ->
-                loop cutoff days fromMtime (Some path) findings rest
-            | "--findings" :: rest when not findings -> loop cutoff days fromMtime config true rest
+                loop cutoff days fromMtime (Some path) findings manifest rest
+            | "--unattended" :: path :: rest when Option.isNone manifest && not (String.IsNullOrWhiteSpace path) ->
+                loop cutoff days fromMtime config findings (Some path) rest
+            | "--findings" :: rest when not findings -> loop cutoff days fromMtime config true manifest rest
             | "--as-of" :: timestamp :: rest when Option.isNone cutoff ->
-                parseCutoff timestamp
-                |> Option.bind (fun t -> loop (Some t) days fromMtime config findings rest)
+                ConfigJson.tryUtc timestamp
+                |> Option.bind (fun t -> loop (Some t) days fromMtime config findings manifest rest)
             | "--days" :: value :: rest when Option.isNone days ->
                 match Int32.TryParse (value, NumberStyles.None, CultureInfo.InvariantCulture) with
-                | true, n when n > 0 -> loop cutoff (Some n) fromMtime config findings rest
+                | true, n when n > 0 -> loop cutoff (Some n) fromMtime config findings manifest rest
                 | _ -> None
-            | "--received-from-mtime" :: rest when not fromMtime -> loop cutoff days true config findings rest
-            | [] when not findings || Option.isSome config ->
-                let config = config |> Option.map (fun path -> path, findings)
+            | "--received-from-mtime" :: rest when not fromMtime -> loop cutoff days true config findings manifest rest
+            | [] ->
+                let through : DateTimeOffset = defaultArg cutoff now
+                let length = defaultArg days 7
+                let configured = config |> Option.map (fun path -> path, findings)
 
-                match cutoff, days, fromMtime with
-                | None, None, false -> Some (config, Window.All, None)
-                | Some t, _, _ ->
-                    let length = defaultArg days 7
-
-                    if int64 length > t.Ticks / TimeSpan.TicksPerDay then
-                        None
-                    else
-                        let window = Window.Ending (t.AddDays (-float length), t)
-                        Some (config, window, if fromMtime then Some t else None)
+                match manifest, config, cutoff with
+                | None, None, _ when findings -> None
+                | None, _, None when days.IsNone && not fromMtime -> Some (Offline (configured, Window.All, None))
+                | _ when int64 length > through.Ticks / TimeSpan.TicksPerDay -> None
+                | None, _, Some t ->
+                    let window = Window.Ending (t.AddDays (-float length), t)
+                    Some (Offline (configured, window, if fromMtime then Some t else None))
+                | Some path, Some settings, _ when not (findings || fromMtime) ->
+                    Some (Unattended (settings, path, through.AddDays (-float length), through, cutoff.IsSome))
                 | _ -> None
             | _ -> None
 
-        loop None None false None false args
+        loop None None false None false None args
 
-    let private readConfig domain path =
-        match path with
-        | None -> Ok None
-        | Some (file, findings) ->
-            try
-                File.ReadAllText (file, Text.UTF8Encoding (false, true))
-                |> Routes.parse domain
-                |> Result.map (fun settings -> Some (settings, findings))
-                |> Result.mapError (fun reason -> $"Invalid configuration. %s{reason}")
-            with
-            | :? Text.DecoderFallbackException -> Error "Invalid configuration. Expected UTF-8 text."
-            | :? IOException
-            | :? UnauthorizedAccessException -> Error "Cannot read configuration."
+    let private readJson name parse file =
+        try
+            File.ReadAllText (file, Text.UTF8Encoding (false, true))
+            |> parse
+            |> Result.mapError (fun reason -> $"Invalid %s{name}. %s{reason}")
+        with
+        | :? Text.DecoderFallbackException -> Error $"Invalid %s{name}. Expected UTF-8 text."
+        | :? IOException
+        | :? UnauthorizedAccessException -> Error $"Cannot read %s{name}."
 
     // Untrusted values must stay on a single line, even when printed to a terminal.
     let private quote (s : string) = JsonSerializer.Serialize s
@@ -281,15 +277,10 @@ module Program =
 
             printfn "  Check published DNS and allow for propagation before investigating persistent differences."
 
-    let private scan directory domain email config window receivedBy =
-        let review = Input.read email receivedBy directory |> Replay.analyse domain window
-
-        for finding in review.Findings do
-            eprintfn "%s" (diagnostic finding)
-
+    let private totals heading (review : Review) =
         let records = review.Reports |> List.collect (fun item -> item.Report.Records)
         let counts = Summary.ofRecords records
-        printfn "Offline observations (unverified reporters)"
+        printfn "%s" heading
         printfn "Reports: %i, rows: %i, messages: %i" review.Reports.Length records.Length counts.Messages
 
         if records.IsEmpty then
@@ -304,6 +295,13 @@ module Program =
                 counts.Quarantined
                 counts.Rejected
 
+    let private scan directory domain email config window receivedBy =
+        let review = Input.read email receivedBy directory |> Replay.analyse domain window
+
+        for finding in review.Findings do
+            eprintfn "%s" (diagnostic finding)
+
+        totals "Offline observations (unverified reporters)" review
         inventory (Option.map fst config) review.Reports
 
         match config with
@@ -312,9 +310,127 @@ module Program =
 
         if review.Findings.IsEmpty then 0 else 2
 
+    let private reason =
+        function
+        | RejectedInput (_, error) -> error.ToString ()
+        | OtherDomain _ -> "OtherDomain"
+        | InvalidPeriod _ -> "InvalidPeriod"
+        | Conflict _ -> "Conflict"
+        | ReporterError _ -> "ReporterError"
+        | Overlap _ -> "Overlap"
+
+    let private unattended completed (snapshot : Coverage.Snapshot) =
+        let utc (t : DateTimeOffset) =
+            t.UtcDateTime.ToString ("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture)
+
+        let showTime = Option.map utc >> Option.defaultValue "never"
+
+        let freshness clock last =
+            (Coverage.freshness completed clock last).ToString().ToLowerInvariant ()
+
+        let collected = snapshot.Collection.LastSuccess
+
+        let status =
+            match snapshot.Collection with
+            | Manifest.Success _ -> "success"
+            | Manifest.Failed _ -> "failed"
+
+        let complete = snapshot.Review.Findings.IsEmpty
+
+        printfn
+            "collection=%s freshness=%s last-success=%s"
+            status
+            (freshness Coverage.Collection collected)
+            (showTime collected)
+
+        printfn
+            "analysis=%s freshness=%s completed=%s"
+            (if complete then "complete" else "partial")
+            (freshness Coverage.Analysis (Some completed))
+            (utc completed)
+
+        for reporter, last in snapshot.Reporters do
+            let clock =
+                if reporter.Regular then
+                    Coverage.Regular
+                else
+                    Coverage.Occasional
+
+            printfn
+                "reporter=%s freshness=%s period-end=%s"
+                (quote reporter.Name)
+                (freshness clock last)
+                (showTime last)
+
+        totals "Trusted observations" snapshot.Review
+
+        // Keep filenames, XML values and unknown senders out of the service log.
+        for issue, count in snapshot.Review.Findings |> List.countBy reason |> List.sort do
+            eprintfn "input=%s count=%i" issue count
+
+        let named, unresolved =
+            snapshot.Assessment.Current
+            |> List.partition (fun group ->
+                match group.Subject with
+                | Assessment.Named _ -> true
+                | Assessment.Unresolved _ -> false
+            )
+
+        for group in named do
+            printfn "%s %s" (group.Level.ToString().ToUpperInvariant ()) (groupSummary group)
+
+        printfn
+            "Unresolved sources: %i, unknown routes: %i, policy reviews: %i"
+            unresolved.Length
+            snapshot.Assessment.UnknownRoutes.Length
+            snapshot.Assessment.PolicyReviews.Length
+
+        match snapshot.Collection with
+        | Manifest.Success _ when complete -> 0
+        | _ -> 2
+
+    let private execute (directory : DirectoryInfo) domain email command =
+        let config = readJson "configuration" (Routes.parse domain)
+
+        match command with
+        | Offline (path, window, receivedBy) ->
+            let settings =
+                match path with
+                | None -> Ok None
+                | Some (file, findings) -> config file |> Result.map (fun value -> Some (value, findings))
+
+            settings
+            |> Result.map (fun value -> scan directory domain email value window receivedBy)
+        | Unattended (path, metadata, after, cutoff, replay) ->
+            let file = FileInfo metadata
+
+            let readManifest () =
+                if
+                    file.DirectoryName = Path.TrimEndingDirectorySeparator directory.FullName
+                    || not (isNull file.LinkTarget)
+                then
+                    Error "Expected a separate manifest file outside the mailbox."
+                else
+                    readJson "manifest" (Manifest.parse cutoff) metadata
+
+            config path
+            |> Result.bind (fun settings ->
+                readManifest ()
+                |> Result.map (fun manifest ->
+                    let snapshot =
+                        Manifest.read settings email cutoff manifest directory
+                        |> Coverage.analyse settings domain (Window.Ending (after, cutoff))
+
+                    unattended (if replay then cutoff else DateTimeOffset.UtcNow) snapshot
+                )
+            )
+
     let private usage () =
         eprintfn
             "Usage: dmarc MAILBOX DOMAIN REPORT-ADDRESS [--config FILE [--findings]] [--as-of YYYY-MM-DDTHH:MM:SSZ [--days N] [--received-from-mtime]]"
+
+        eprintfn
+            "       dmarc MAILBOX DOMAIN REPORT-ADDRESS --config FILE --unattended MANIFEST [--as-of YYYY-MM-DDTHH:MM:SSZ] [--days N]"
 
         1
 
@@ -322,19 +438,18 @@ module Program =
     let main argv =
         match Array.toList argv with
         | folder :: domain :: email :: rest when not (String.IsNullOrWhiteSpace folder) ->
-            match options rest with
+            match options DateTimeOffset.UtcNow rest with
             | None -> usage ()
-            | Some (path, window, receivedBy) ->
-                match readConfig domain path with
-                | Error message ->
-                    eprintfn "%s" message
-                    1
-                | Ok config ->
-                    try
-                        scan (DirectoryInfo folder) domain email config window receivedBy
-                    with
-                    | :? IOException
-                    | :? UnauthorizedAccessException ->
-                        eprintfn "Cannot read mailbox. Expected a flat directory of message files."
+            | Some command ->
+                try
+                    match execute (DirectoryInfo folder) domain email command with
+                    | Ok result -> result
+                    | Error message ->
+                        eprintfn "%s" message
                         1
+                with
+                | :? IOException
+                | :? UnauthorizedAccessException ->
+                    eprintfn "Cannot read mailbox. Expected a flat directory of message files."
+                    1
         | _ -> usage ()
