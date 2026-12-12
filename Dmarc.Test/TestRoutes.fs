@@ -15,7 +15,7 @@ module TestRoutes =
     open Mailbox
     open TestInput
 
-    let private example =
+    let example =
         use reader = new StreamReader (EmbeddedResource.read "routes.example.json")
         reader.ReadToEnd ()
 
@@ -29,7 +29,7 @@ module TestRoutes =
         finally
             folder.Delete true
 
-    let private configured (config : string) =
+    let configured (config : string) =
         configuredBytes (Encoding.UTF8.GetBytes config)
 
     let private sender ip = report.Replace ("192.168.0.1", ip)

@@ -47,7 +47,7 @@ nix run . -- ./reports example.com reports@example.com \
   --config "$HOME/.config/dmarc/routes.json"
 ```
 
-The JSON file has three fields.
+The JSON file has three required fields.
 
 * `policyDomain` must match the command-line domain. Use ASCII domain names.
 * Each entry in `routes` names a `direct` sender, `forwarder` or `mailing-list`.
@@ -70,6 +70,46 @@ expected. Within one route the inventory shows the most specific matching
 range. If several routes match, it shows every candidate as `ambiguous`.
 An unknown sender is `unmatched`. Neither case changes the counts or exit
 status. Keep the output private as it includes your configured expectations.
+
+## Review findings locally
+
+Add `--findings` to a configured replay to see what would merit attention.
+This is a dry run over unverified reports. It sends no notifications and
+leaves the scan exit status unchanged.
+
+```sh
+nix run . -- ./reports example.com reports@example.com \
+  --config "$HOME/.config/dmarc/routes.json" --findings \
+  --as-of 2024-05-27T00:00:00Z --days 7
+```
+
+* **ALERT** marks a rejected or quarantined direct sender or a failed required
+  alignment check on a direct route. SPF can still carry a message through
+  DMARC when DKIM breaks. A receiver override never changes the DMARC count.
+* **WARNING** marks a failed check explained entirely by temporary errors.
+  Missing results do not qualify. DKIM uses configured signers, falling back
+  to the From domain if none are configured. SPF excludes HELO results and
+  checks the envelope domain when present. A repeat in a later non-overlapping
+  period from the same reporter escalates to an alert.
+* **REVIEW** marks an aligned pass from an unknown or ambiguous source, a
+  DKIM pass without a confirmed configured signer, or a missed requirement on
+  a forwarder or list. A rejected unknown source that failed both checks
+  contributes to the totals only.
+* **UNKNOWN** means the window has no evidence for a configured route.
+
+Current findings group affected messages by route and fault. Each reporter
+has its own timeline for each check. Any affected row counts, even alongside
+clean rows in the same period. Only a later clean period for that reporter
+and route can clear a fault. Overlapping reports and reports with errors
+cannot confirm recovery. History retains the earlier counts, UTC intervals,
+report IDs and local file references. One message may have multiple faults,
+so avoid summing counts across findings.
+
+To compare the reported domain policy with your intended value, optionally
+set `"expectedPolicy": "reject"` at the top level of the JSON file. The
+other values are `none` and `quarantine`. Without this field, the scanner
+shows disagreements between observed `p` values. The policy review also
+includes reporter errors. It does not query or change DNS.
 
 ## Interpret the result
 
