@@ -175,8 +175,8 @@ The unattended summary shows three independent clocks.
 A missing timestamp is shown as `never`. Occasional reporters have no
 deadline. A late delivery of an old report leaves coverage old. A completed
 scan prints its own completion time (`--as-of` for a replay). If the next job
-fails or never runs, age the last completion time independently. The scanner
-does not persist state. Empty windows mean mail health is unknown.
+fails or never runs, age the last completion time independently. Each run
+recomputes the result from the archive. Empty windows mean mail health is unknown.
 
 Unattended scans show current findings for named routes and counts for
 unresolved sources, unknown routes and policy reviews. Gaps such as missing
@@ -184,6 +184,58 @@ files, failed attestations, digest mismatches and malformed attachments are
 counted by reason on stderr. Input warnings cover the retained archive so
 that a newly arrived conflict stays visible even for an old period. Use
 offline replay privately for details.
+
+## Publish a Prometheus snapshot
+
+Add `--metrics FILE.prom` to an unattended scan. Use one file per policy
+domain in a dedicated directory for [node exporter's textfile collector](https://github.com/prometheus/node_exporter#textfile-collector).
+Create the directory first and give the exporter read access to the metrics.
+Keep the archive, configuration and manifest private.
+
+```sh
+nix run . -- ./reports example.com dmarc@example.com \
+  --config "$HOME/.config/dmarc/routes.json" \
+  --unattended "$HOME/.local/state/dmarc/deliveries.json" \
+  --metrics /var/lib/dmarc-metrics/example.com.prom
+promtool check metrics < /var/lib/dmarc-metrics/example.com.prom
+```
+
+The scanner writes a temporary file beside the destination, closes it, then
+renames it over the previous snapshot. A completed partial scan publishes
+its observations and gaps together. A fatal scan or publication failure
+leaves the last snapshot to age. To reproduce the summary, use the same
+archive, manifest and configuration with the recorded cutoff and window
+length. Omit `--metrics` during replay to leave the live snapshot alone.
+
+All metrics are gauges with the prefix `dmarc_` and a `domain` label. Flags
+use 1 for true and 0 for false. Timestamps are Unix seconds. A missing
+collection or reporter timestamp has value 0 and a separate presence flag.
+
+| Metric after `dmarc_` | Meaning |
+| --- | --- |
+| `collection_last_attempt_success`, `collection_has_success` | Did the latest attempt succeed? Has any collection succeeded? |
+| `collection_last_success_timestamp_seconds` | Last successful collection, even if empty |
+| `analysis_timestamp_seconds`, `analysis_complete` | Scan completion time and whether there were no input warnings |
+| `input_issues{reason}` | Count by diagnostic reason across the retained archive |
+| `reporter_regular{reporter}`, `reporter_observed{reporter}` | Expected cadence and presence of any accepted period in the archive |
+| `reporter_period_end_timestamp_seconds{reporter}` | Latest accepted period end for each configured reporter |
+| `window_end_timestamp_seconds`, `window_seconds` | Inclusive cutoff and duration |
+| `window_observed`, `route_observed{route}` | Any trusted observations in the window, overall and for each configured route |
+| `reports`, `rows` | Distinct accepted reports and their rows in the window |
+| `messages{outcome}` | Observed messages by DMARC outcome, `pass` or `fail` |
+| `disposition_messages{disposition}` | Observed messages by action, `none`, `quarantine` or `reject` |
+| `alignment_failures{mechanism}` | Messages failing aligned `dkim` or `spf`, counted independently |
+| `route_finding_messages{route,fault,level}` | Affected messages in each current group at its highest severity |
+| `unresolved_sources`, `policy_reviews` | Unresolved sources needing review and reports with policy issues |
+
+The route faults are `dkim`, `spf`, `quarantine`, `reject` and
+`unconfirmed_signer`. Levels are `alert`, `warning` and `review`.
+Configured series include explicit zeros. Check coverage before interpreting
+a zero. Evidence can age out of the window without confirming a repair.
+To detect a stopped scan, check for a missing series with
+`absent(dmarc_analysis_timestamp_seconds{domain="example.com"})` and compare
+`time() - dmarc_analysis_timestamp_seconds{domain="example.com"}` with the
+36-hour threshold in seconds.
 
 ## Interpret the result
 
@@ -200,7 +252,7 @@ IDs are flagged and counted in full, so totals can include repeated observations
 | Exit | Meaning |
 | --- | --- |
 | 0 | Scan completed without input warnings. Zero observations means mail health is unknown. |
-| 1 | Fatal failure such as invalid arguments, unreadable mailbox, or invalid or unreadable configuration or manifest. |
+| 1 | Fatal failure such as invalid arguments, unreadable mailbox, invalid configuration or manifest, or a failed metrics write. The previous snapshot is preserved. |
 | 2 | The scan completed with input warnings or the collector reported a failed attempt. Stdout includes usable observations and stderr counts or explains input warnings. |
 
 Authentication failures in the reported traffic and clock ages do not
