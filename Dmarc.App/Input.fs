@@ -23,6 +23,7 @@ type Source =
     {
         File : string
         Part : int option
+        Received : DateTimeOffset option
     }
 
     override this.ToString () =
@@ -129,11 +130,12 @@ module Input =
         message.To.Mailboxes |> Seq.exists (fun mailbox -> mailbox.Address = address)
         || message.Headers.["X-Original-To"] = address
 
-    let private readFile address (file : FileInfo) =
+    let private readFile address received (file : FileInfo) =
         let source =
             {
                 File = file.Name
                 Part = None
+                Received = received
             }
 
         let reject reason = [ source, Error reason ]
@@ -183,12 +185,21 @@ module Input =
             with :? FormatException ->
                 reject InvalidMessage
 
-    let read address (directory : DirectoryInfo) =
+    let read address receivedBy (directory : DirectoryInfo) =
         directory.EnumerateFileSystemInfos ()
         |> Seq.sortBy (fun entry -> entry.Name)
         |> Seq.collect (fun entry ->
             match entry with
-            | :? FileInfo as file when isNull file.LinkTarget -> readFile address file
+            | :? FileInfo as file when isNull file.LinkTarget ->
+                match receivedBy with
+                | None -> readFile address None file
+                | Some cutoff ->
+                    let received = DateTimeOffset file.LastWriteTimeUtc
+
+                    if received <= cutoff then
+                        readFile address (Some received) file
+                    else
+                        []
             | _ -> raise (IOException "Expected a flat folder containing only message files")
         )
         |> Seq.toList

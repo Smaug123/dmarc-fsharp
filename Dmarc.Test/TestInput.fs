@@ -39,7 +39,13 @@ module TestInput =
                             plain report
                             plain "<feedback><PRIVATE-XML /></feedback>"
                         ]
-                    mail [ plain (report.Replace ("12345678901234567890", "second")) ]
+                    let nextDay =
+                        report
+                            .Replace("12345678901234567890", "second")
+                            .Replace("1716681600", "1716768000")
+                            .Replace ("1716767999", "1716854399")
+
+                    mail [ plain nextDay ]
                 ]
 
         result.ExitCode |> shouldEqual 2
@@ -114,3 +120,32 @@ module TestInput =
         Assert.That (result.Errors, Does.Contain "MessageTooLarge")
         Assert.That (result.Errors, Does.Contain "TooManyParts")
         Assert.That (result.Output, Does.Not.Contain "No observations")
+
+    [<Test>]
+    let ``A raw XML message selected by original recipient is readable`` () =
+        let body =
+            String.concat
+                "\r\n"
+                [
+                    "From: reporter@example.org"
+                    "To: reports@example.net"
+                    "X-Original-To: " + address
+                    "MIME-Version: 1.0"
+                    "Content-Type: text/xml"
+                    ""
+                    report
+                ]
+
+        let result = run [] [ body ]
+        result.ExitCode |> shouldEqual 0
+        Assert.That (result.Output, Does.Contain "messages: 1")
+
+    [<Test>]
+    let ``Stop just beyond the XML depth limit`` () =
+        let nested n =
+            String.replicate n "<a>" + String.replicate n "</a>"
+
+        let result = run [] [ mail [ plain (nested 32) ; plain (nested 33) ] ]
+        result.ExitCode |> shouldEqual 2
+        Assert.That (result.Errors, Does.Contain "attachment 1: InvalidReport")
+        Assert.That (result.Errors, Does.Contain "attachment 2: XmlTooDeep")
