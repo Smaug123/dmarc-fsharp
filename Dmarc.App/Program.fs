@@ -14,42 +14,104 @@ module Program =
             manifest : string *
             after : DateTimeOffset *
             cutoff : DateTimeOffset *
-            replay : bool
+            replay : bool *
+            metrics : string option
+
+    type private Flags =
+        {
+            Cutoff : DateTimeOffset option
+            Days : int option
+            FromMtime : bool
+            Config : string option
+            Findings : bool
+            Manifest : string option
+            Metrics : string option
+        }
 
     let private options now args =
-        let rec loop cutoff days fromMtime config findings manifest remaining =
-            match remaining with
-            | "--config" :: path :: rest when Option.isNone config && not (String.IsNullOrWhiteSpace path) ->
-                loop cutoff days fromMtime (Some path) findings manifest rest
-            | "--unattended" :: path :: rest when Option.isNone manifest && not (String.IsNullOrWhiteSpace path) ->
-                loop cutoff days fromMtime config findings (Some path) rest
-            | "--findings" :: rest when not findings -> loop cutoff days fromMtime config true manifest rest
-            | "--as-of" :: timestamp :: rest when Option.isNone cutoff ->
-                ConfigJson.tryUtc timestamp
-                |> Option.bind (fun t -> loop (Some t) days fromMtime config findings manifest rest)
-            | "--days" :: value :: rest when Option.isNone days ->
-                match Int32.TryParse (value, NumberStyles.None, CultureInfo.InvariantCulture) with
-                | true, n when n > 0 -> loop cutoff (Some n) fromMtime config findings manifest rest
-                | _ -> None
-            | "--received-from-mtime" :: rest when not fromMtime -> loop cutoff days true config findings manifest rest
-            | [] ->
-                let through : DateTimeOffset = defaultArg cutoff now
-                let length = defaultArg days 7
-                let configured = config |> Option.map (fun path -> path, findings)
+        let finish flags =
+            let through = defaultArg flags.Cutoff now
+            let length = defaultArg flags.Days 7
+            let configured = flags.Config |> Option.map (fun path -> path, flags.Findings)
 
-                match manifest, config, cutoff with
-                | None, None, _ when findings -> None
-                | None, _, None when days.IsNone && not fromMtime -> Some (Offline (configured, Window.All, None))
-                | _ when int64 length > through.Ticks / TimeSpan.TicksPerDay -> None
-                | None, _, Some t ->
-                    let window = Window.Ending (t.AddDays (-float length), t)
-                    Some (Offline (configured, window, if fromMtime then Some t else None))
-                | Some path, Some settings, _ when not (findings || fromMtime) ->
-                    Some (Unattended (settings, path, through.AddDays (-float length), through, cutoff.IsSome))
-                | _ -> None
+            match flags.Manifest, flags.Config, flags.Cutoff with
+            | None, _, _ when flags.Metrics.IsSome -> None
+            | None, None, _ when flags.Findings -> None
+            | None, _, None when flags.Days.IsNone && not flags.FromMtime ->
+                Some (Offline (configured, Window.All, None))
+            | _ when int64 length > through.Ticks / TimeSpan.TicksPerDay -> None
+            | None, _, Some t ->
+                let window = Window.Ending (t.AddDays (-float length), t)
+                Some (Offline (configured, window, if flags.FromMtime then Some t else None))
+            | Some path, Some settings, _ when not (flags.Findings || flags.FromMtime) ->
+                let after = through.AddDays (-float length)
+                Some (Unattended (settings, path, after, through, flags.Cutoff.IsSome, flags.Metrics))
             | _ -> None
 
-        loop None None false None false None args
+        let rec loop flags remaining =
+            match remaining with
+            | "--config" :: path :: rest when flags.Config.IsNone && not (String.IsNullOrWhiteSpace path) ->
+                loop
+                    { flags with
+                        Config = Some path
+                    }
+                    rest
+            | "--unattended" :: path :: rest when flags.Manifest.IsNone && not (String.IsNullOrWhiteSpace path) ->
+                loop
+                    { flags with
+                        Manifest = Some path
+                    }
+                    rest
+            | "--metrics" :: path :: rest when flags.Metrics.IsNone && Path.GetExtension path = ".prom" ->
+                loop
+                    { flags with
+                        Metrics = Some path
+                    }
+                    rest
+            | "--findings" :: rest when not flags.Findings ->
+                loop
+                    { flags with
+                        Findings = true
+                    }
+                    rest
+            | "--as-of" :: timestamp :: rest when flags.Cutoff.IsNone ->
+                ConfigJson.tryUtc timestamp
+                |> Option.bind (fun t ->
+                    loop
+                        { flags with
+                            Cutoff = Some t
+                        }
+                        rest
+                )
+            | "--days" :: value :: rest when flags.Days.IsNone ->
+                match Int32.TryParse (value, NumberStyles.None, CultureInfo.InvariantCulture) with
+                | true, n when n > 0 ->
+                    loop
+                        { flags with
+                            Days = Some n
+                        }
+                        rest
+                | _ -> None
+            | "--received-from-mtime" :: rest when not flags.FromMtime ->
+                loop
+                    { flags with
+                        FromMtime = true
+                    }
+                    rest
+            | [] -> finish flags
+            | _ -> None
+
+        loop
+            {
+                Cutoff = None
+                Days = None
+                FromMtime = false
+                Config = None
+                Findings = false
+                Manifest = None
+                Metrics = None
+            }
+            args
 
     let private readJson name parse file =
         try
@@ -277,13 +339,12 @@ module Program =
 
             printfn "  Check published DNS and allow for propagation before investigating persistent differences."
 
-    let private totals heading (review : Review) =
-        let records = review.Reports |> List.collect (fun item -> item.Report.Records)
-        let counts = Summary.ofRecords records
+    let private totals heading (values : Coverage.Totals) =
+        let counts = values.Counts
         printfn "%s" heading
-        printfn "Reports: %i, rows: %i, messages: %i" review.Reports.Length records.Length counts.Messages
+        printfn "Reports: %i, rows: %i, messages: %i" values.Reports values.Rows counts.Messages
 
-        if records.IsEmpty then
+        if values.Rows = 0 then
             printfn "No observations. Mail health unknown."
         else
             printfn "DMARC pass: %i, fail: %i" counts.Passed counts.DmarcFailures
@@ -301,7 +362,7 @@ module Program =
         for finding in review.Findings do
             eprintfn "%s" (diagnostic finding)
 
-        totals "Offline observations (unverified reporters)" review
+        totals "Offline observations (unverified reporters)" (Coverage.totals review)
         inventory (Option.map fst config) review.Reports
 
         match config with
@@ -309,15 +370,6 @@ module Program =
         | _ -> ()
 
         if review.Findings.IsEmpty then 0 else 2
-
-    let private reason =
-        function
-        | RejectedInput (_, error) -> error.ToString ()
-        | OtherDomain _ -> "OtherDomain"
-        | InvalidPeriod _ -> "InvalidPeriod"
-        | Conflict _ -> "Conflict"
-        | ReporterError _ -> "ReporterError"
-        | Overlap _ -> "Overlap"
 
     let private unattended completed (snapshot : Coverage.Snapshot) =
         let utc (t : DateTimeOffset) =
@@ -335,7 +387,7 @@ module Program =
             | Manifest.Success _ -> "success"
             | Manifest.Failed _ -> "failed"
 
-        let complete = snapshot.Review.Findings.IsEmpty
+        let complete = snapshot.Issues.IsEmpty
 
         printfn
             "collection=%s freshness=%s last-success=%s"
@@ -362,32 +414,41 @@ module Program =
                 (freshness clock last)
                 (showTime last)
 
-        totals "Trusted observations" snapshot.Review
+        totals "Trusted observations" snapshot.Totals
 
         // Keep filenames, XML values and unknown senders out of the service log.
-        for issue, count in snapshot.Review.Findings |> List.countBy reason |> List.sort do
+        for KeyValue (issue, count) in snapshot.Issues do
             eprintfn "input=%s count=%i" issue count
 
-        let named, unresolved =
-            snapshot.Assessment.Current
-            |> List.partition (fun group ->
-                match group.Subject with
-                | Assessment.Named _ -> true
-                | Assessment.Unresolved _ -> false
-            )
-
-        for group in named do
+        for group in snapshot.Findings do
             printfn "%s %s" (group.Level.ToString().ToUpperInvariant ()) (groupSummary group)
 
         printfn
             "Unresolved sources: %i, unknown routes: %i, policy reviews: %i"
-            unresolved.Length
-            snapshot.Assessment.UnknownRoutes.Length
-            snapshot.Assessment.PolicyReviews.Length
+            snapshot.UnresolvedSources
+            (snapshot.Routes |> List.filter (snd >> not) |> List.length)
+            snapshot.PolicyReviews
 
         match snapshot.Collection with
         | Manifest.Success _ when complete -> 0
         | _ -> 2
+
+    let private publish (directory : DirectoryInfo) config manifest metrics completed snapshot =
+        match metrics with
+        | None -> Ok ()
+        | Some path ->
+            try
+                let file = FileInfo path
+
+                if not (Textfile.separateFrom directory [ config ; manifest ] file) then
+                    Error "Expected a separate metrics file outside the mailbox."
+                else
+                    Metrics.render completed snapshot |> Textfile.publish file.FullName
+                    Ok ()
+            with
+            | :? IOException
+            | :? UnauthorizedAccessException ->
+                Error "Cannot publish metrics. Check the destination directory and permissions."
 
     let private execute (directory : DirectoryInfo) domain email command =
         let config = readJson "configuration" (Routes.parse domain)
@@ -401,7 +462,7 @@ module Program =
 
             settings
             |> Result.map (fun value -> scan directory domain email value window receivedBy)
-        | Unattended (path, metadata, after, cutoff, replay) ->
+        | Unattended (path, metadata, after, cutoff, replay, metrics) ->
             let file = FileInfo metadata
 
             let readManifest () =
@@ -416,12 +477,15 @@ module Program =
             config path
             |> Result.bind (fun settings ->
                 readManifest ()
-                |> Result.map (fun manifest ->
+                |> Result.bind (fun manifest ->
                     let snapshot =
                         Manifest.read settings email cutoff manifest directory
-                        |> Coverage.analyse settings domain (Window.Ending (after, cutoff))
+                        |> Coverage.analyse settings domain after cutoff
 
-                    unattended (if replay then cutoff else DateTimeOffset.UtcNow) snapshot
+                    let completed = if replay then cutoff else DateTimeOffset.UtcNow
+
+                    publish directory path metadata metrics completed snapshot
+                    |> Result.map (fun () -> unattended completed snapshot)
                 )
             )
 
@@ -430,7 +494,7 @@ module Program =
             "Usage: dmarc MAILBOX DOMAIN REPORT-ADDRESS [--config FILE [--findings]] [--as-of YYYY-MM-DDTHH:MM:SSZ [--days N] [--received-from-mtime]]"
 
         eprintfn
-            "       dmarc MAILBOX DOMAIN REPORT-ADDRESS --config FILE --unattended MANIFEST [--as-of YYYY-MM-DDTHH:MM:SSZ] [--days N]"
+            "       dmarc MAILBOX DOMAIN REPORT-ADDRESS --config FILE --unattended MANIFEST [--metrics FILE.prom] [--as-of YYYY-MM-DDTHH:MM:SSZ] [--days N]"
 
         1
 

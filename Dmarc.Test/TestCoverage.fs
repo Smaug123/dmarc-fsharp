@@ -13,8 +13,8 @@ module TestCoverage =
     open Mailbox
     open TestInput
 
-    let private cutoff = "2024-05-27T00:00:00Z"
-    let private primary = "reports.example.net"
+    let cutoff = "2024-05-27T00:00:00Z"
+    let primary = "reports.example.net"
     let private occasional = "reports.example.org"
 
     let private good =
@@ -22,25 +22,26 @@ module TestCoverage =
 
     let private broken = good.Replace ("<dkim>pass", "<dkim>fail")
 
-    let private delivery i (body : string) from received =
+    let delivery i (body : string) from received =
         let digest = Encoding.UTF8.GetBytes body |> SHA256.HashData |> Convert.ToHexString
         let attested = if from = "" then "null" else $"\"{from}\""
         $$"""{"file":"{{i}}.eml","sha256":"{{digest}}","recipient":"{{address}}","received":"{{received}}","dmarcPassFrom":{{attested}}}"""
 
-    let private manifest success deliveries =
+    let manifest success deliveries =
         let entries = String.concat "," deliveries
         $$"""{"lastAttempt":"success","lastSuccess":"{{success}}","deliveries":[{{entries}}]}"""
 
-    let private scan (json : string) options messages =
+    let scanWith config (json : string) options messages =
         let path = Path.GetTempFileName ()
 
         try
             File.WriteAllText (path, json)
-            TestRoutes.configured TestRoutes.example ("--unattended" :: path :: options) messages
+            TestRoutes.configured config ("--unattended" :: path :: options) messages
         finally
             File.Delete path
 
-    let private at time = [ "--as-of" ; time ]
+    let scan = scanWith TestRoutes.example
+    let at time = [ "--as-of" ; time ]
 
     [<Test>]
     let ``Delivery establishes the recipient and reporter even when MIME and XML say otherwise`` () =
