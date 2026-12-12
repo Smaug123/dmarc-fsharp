@@ -14,6 +14,7 @@
         <Compile Include="TestSummary.fs" />
         <Compile Include="TestInput.fs" />
         <Compile Include="TestFormats.fs" />
+        <Compile Include="TestReplay.fs" />
         <EmbeddedResource Include="current.xml" />
         <EmbeddedResource Include="example.xml" />
     </ItemGroup>
